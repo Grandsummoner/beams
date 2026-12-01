@@ -1,0 +1,80 @@
+name: Build MetaModule Plugin
+
+# Separate from build.yml (the VCV Rack build). Produces Beams-vX.Y.Z.mmplugin.
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      sdk_ref:
+        description: 'metamodule-plugin-sdk branch/tag to build against'
+        required: false
+        default: 'main'
+
+permissions:
+  contents: write   # needed to attach the .mmplugin to a release on tag pushes
+
+jobs:
+  build-mmplugin:
+    name: MetaModule plugin
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout plugin
+        uses: actions/checkout@v4
+
+      - name: Checkout MetaModule plugin SDK
+        uses: actions/checkout@v4
+        with:
+          repository: 4ms/metamodule-plugin-sdk
+          ref: ${{ github.event.inputs.sdk_ref || 'main' }}
+          path: metamodule-plugin-sdk
+          submodules: recursive
+
+      # The SDK ships its libc archive for GCC 12.x and 15.3, so use 12.3.
+      - name: Install Arm GNU Toolchain (arm-none-eabi-gcc)
+        uses: carlosperate/arm-none-eabi-gcc-action@v1
+        with:
+          release: '12.3.Rel1'
+
+      - name: Install cmake
+        uses: jwlawson/actions-setup-cmake@v2
+        with:
+          cmake-version: '3.26.x'
+
+      - name: Install ninja and jq
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ninja-build jq
+
+      - name: Validate plugin-mm.json
+        run: jq -e . metamodule/plugin-mm.json >/dev/null
+
+      - name: Configure
+        run: |
+          mkdir -p metamodule-plugins
+          cmake -S metamodule -B build -G Ninja \
+            -DMETAMODULE_SDK_DIR=${{ github.workspace }}/metamodule-plugin-sdk \
+            -DINSTALL_DIR=${{ github.workspace }}/metamodule-plugins
+
+      - name: Build
+        run: cmake --build build
+
+      # Release file naming: [BrandSlug]-v[plugin-version].mmplugin
+      - name: Name the plugin file with its version
+        run: |
+          VERSION=$(jq -r .version plugin.json)
+          cd metamodule-plugins
+          for f in *.mmplugin; do mv "$f" "${f%.mmplugin}-v${VERSION}.mmplugin"; done
+          ls -l
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: mmplugin
+          path: metamodule-plugins/*.mmplugin
+
+      - name: Attach to release (tag pushes only)
+        if: startsWith(github.ref, 'refs/tags/')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: metamodule-plugins/*.mmplugin
