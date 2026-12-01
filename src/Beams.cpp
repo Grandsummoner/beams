@@ -9,7 +9,24 @@
 #include <vector>
 #include <string>
 #include <mutex>
+#ifdef METAMODULE
+#include <atomic>
+// The device's libstdc++ has no std::mutex (no threads), so the MetaModule build uses a tiny
+// spin lock with the same lock()/try_lock()/unlock() interface. Held only for a buffer swap on the
+// GUI thread and (try_lock) per-sample reads on the audio thread, so contention is negligible.
+struct BeamsMutex {
+	std::atomic_flag f = ATOMIC_FLAG_INIT;
+	void lock() { while (f.test_and_set(std::memory_order_acquire)) {} }
+	bool try_lock() { return !f.test_and_set(std::memory_order_acquire); }
+	void unlock() { f.clear(std::memory_order_release); }
+};
+#else
+using BeamsMutex = std::mutex;
+#endif
 #include <fstream>
+#ifdef METAMODULE
+#include "filesystem/async_filebrowser.hh"
+#endif
 
 // ---------------------------------------------------------------------
 // Euclidean rhythm generator
@@ -183,6 +200,9 @@ struct Beams : Module {
 		ENUMS(LEN_PARAM, 4), ENUMS(STEPS_PARAM, 4), ENUMS(ROT_PARAM, 4),
 		ENUMS(RRMODE_PARAM, 4), ENUMS(FILL_PARAM, 4), ENUMS(INV_PARAM, 4),
 		ENUMS(MUTE_PARAM, 4),
+#ifdef METAMODULE
+		ENUMS(LOAD_PARAM, 4),  // MetaModule: LOAD is a momentary button (no desktop file dialog on device)
+#endif
 		PARAMS_LEN
 	};
 	enum InputId {
@@ -196,12 +216,18 @@ struct Beams : Module {
 	};
 	enum LightId {
 		LINK_LEFT_LIGHT, LINK_RIGHT_LIGHT,
+#ifdef METAMODULE
+		ENUMS(RR_DOT_LIGHT, 16),  // MetaModule: round-robin dots as lights (4 per track)
+#endif
 		LIGHTS_LEN
 	};
 
 	TrackVoice tracks[4];
 	dsp::SchmittTrigger clockInTrig;
 	float internalPhase = 0.f;
+#ifdef METAMODULE
+	bool loadWasPressed[4] = {false, false, false, false};
+#endif
 
 	// Master clock bookkeeping. One "tick" = one 16th-note pulse from the
 	// CLOCK input (if patched) or from TEMPO. tickCounter is also sent to
@@ -242,6 +268,10 @@ struct Beams : Module {
 		}
 		configOutput(MASTER_L_OUTPUT, "Master L");
 		configOutput(MASTER_R_OUTPUT, "Master R");
+#ifdef METAMODULE
+		for (int i = 0; i < 4; i++)
+			configButton(LOAD_PARAM + i, string::f("Track %d: load samples (pick a folder)", i + 1));
+#endif
 
 		leftExpander.producerMessage = &leftIntelProducer;
 		leftExpander.consumerMessage = &leftIntelConsumer;
@@ -268,12 +298,12 @@ struct Beams : Module {
 	// Decoding happens outside the lock; only the swap is locked, and the
 	// audio thread uses try_lock (skips playback for that sample rather
 	// than ever blocking).
-	std::mutex sampleMutex;
+	BeamsMutex sampleMutex;
 
 	bool loadTrackFolder(int track, const std::string& dir, float engineRate) {
 		LoadedKit kit;
 		if (!decodeKit(dir, engineRate, kit)) return false;
-		std::lock_guard<std::mutex> g(sampleMutex);
+		std::lock_guard<BeamsMutex> g(sampleMutex);
 		TrackVoice& t = tracks[track];
 		for (int i = 0; i < 4; i++) t.slots[i] = std::move(kit.slots[i]);
 		t.loadedCount = kit.count;
@@ -285,7 +315,7 @@ struct Beams : Module {
 	}
 
 	void onReset() override {
-		std::lock_guard<std::mutex> g(sampleMutex);
+		std::lock_guard<BeamsMutex> g(sampleMutex);
 		for (int i = 0; i < 4; i++) tracks[i] = TrackVoice();
 	}
 
@@ -313,6 +343,31 @@ struct Beams : Module {
 	}
 
 	void process(const ProcessArgs& args) override {
+#ifdef METAMODULE
+		// MetaModule: LOAD is a momentary param. On a press, ask the firmware's async folder
+		// browser (safe to call from here); its callback runs on the GUI thread, where file
+		// access and decoding are allowed, and swaps the kit in under sampleMutex as before.
+		for (int i = 0; i < 4; i++) {
+			bool pressed = params[LOAD_PARAM + i].getValue() > 0.5f;
+			if (pressed && !loadWasPressed[i]) {
+				std::string start = tracks[i].folder.empty() ? std::string() : system::getDirectory(tracks[i].folder);
+				float sr = args.sampleRate;
+				async_osdialog_file(OSDIALOG_OPEN_DIR, start.empty() ? NULL : start.c_str(), NULL, NULL,
+					[this, i, sr](char* path) {
+						if (!path) return;
+						std::string picked = path;
+						free(path);
+						loadTrackFolder(i, picked, sr);
+					});
+			}
+			loadWasPressed[i] = pressed;
+			for (int d = 0; d < 4; d++) {
+				float b = 0.f;
+				if (d < tracks[i].loadedCount) b = (d == tracks[i].lastPlayed) ? 1.f : 0.35f;
+				lights[RR_DOT_LIGHT + i * 4 + d].setBrightness(b);
+			}
+		}
+#endif
 		// --- Intel link: read whatever's there this frame (decay offset
 		// only -- Beams has no modulation targets of its own beyond that
 		// one knob-sharing trick) ---
@@ -377,7 +432,7 @@ struct Beams : Module {
 			}
 		}
 
-		std::unique_lock<std::mutex> sampleLock(sampleMutex, std::try_to_lock);
+		std::unique_lock<BeamsMutex> sampleLock(sampleMutex, std::try_to_lock);
 		bool canPlay = sampleLock.owns_lock();  // false only while a freshly loaded kit is being swapped in
 
 		float mixL = 0.f, mixR = 0.f;
@@ -483,6 +538,13 @@ struct Beams : Module {
 // mm. Every fixed metric below goes through mm() so strokes/radii/dot
 // pitches match the printed guides (an earlier version used raw mm
 // numbers as pixels, which made dots/strokes ~3x too small).
+// MetaModule build (-DMETAMODULE, see metamodule/): the custom NanoVG-drawn
+// widgets below can't render on the device, so that build substitutes
+// stock-based widgets from metamodule/mm_widgets.hpp. The Rack build is unchanged.
+#ifdef METAMODULE
+#include "mm_widgets.hpp"
+#else
+#define MM_WIDGET_ADDPARAM_OVERLOADS
 static float mm(float v) {
 	return mm2px(Vec(v, 0.f)).x;
 }
@@ -768,8 +830,10 @@ struct RRDotsWidget : Widget {
 		}
 	}
 };
+#endif  // METAMODULE
 
 struct BeamsWidget : ModuleWidget {
+	MM_WIDGET_ADDPARAM_OVERLOADS
 	BeamsWidget(Beams* module) {
 		setModule(module);
 		setPanel(createPanel(asset::plugin(pluginInstance, "res/Beams.svg")));
@@ -792,17 +856,33 @@ struct BeamsWidget : ModuleWidget {
 
 			addParam(placeParam<RRModeButton>(module, Beams::RRMODE_PARAM + i, RR_X[i], RR_Y, RR_W, RR_H));
 
+#ifdef METAMODULE
+			// Round-robin readout as 4 lights (brass / maroon / navy / white) on the printed guide dots
+			for (int d = 0; d < 4; d++) {
+				Vec dp = mm2px(Vec(DOTS_BOX_X[i] + DOTS_PAD + d * DOTS_PITCH, DOTS_BOX_Y + DOTS_BOX_H / 2.f));
+				int lid = Beams::RR_DOT_LIGHT + i * 4 + d;
+				if (d == 0)      addChild(createLightCentered<TinySimpleLight<YellowLight>>(dp, module, lid));
+				else if (d == 1) addChild(createLightCentered<TinySimpleLight<RedLight>>(dp, module, lid));
+				else if (d == 2) addChild(createLightCentered<TinySimpleLight<BlueLight>>(dp, module, lid));
+				else             addChild(createLightCentered<TinySimpleLight<WhiteLight>>(dp, module, lid));
+			}
+#else
 			auto* dots = new RRDotsWidget();
 			dots->module = module;
 			dots->track = i;
 			dots->box.pos = mm2px(Vec(DOTS_BOX_X[i], DOTS_BOX_Y));
 			addChild(dots);
+#endif
 
+#ifdef METAMODULE
+			addParam(createParamCentered<LoadButton>(mm2px(Vec(LOAD_X[i], LOAD_Y)), module, Beams::LOAD_PARAM + i));
+#else
 			auto* load = new LoadButton();
 			load->module = module;
 			load->track = i;
 			load->box.pos = mm2px(Vec(LOAD_X[i], LOAD_Y)).minus(load->box.size.div(2.f));
 			addChild(load);
+#endif
 
 			// 2 columns x 3 rows: left = sound, right = rhythm.
 			addParam(placeParam<BeamsKnob>(module, Beams::LEVEL_PARAM + i, KNOB_XL[i], KNOB_Y[0], KNOB_SIZE, KNOB_SIZE));

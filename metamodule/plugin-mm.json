@@ -1,0 +1,12 @@
+{
+	"MetaModuleBrandName": "Grandsummoner",
+	"MetaModulePluginMaintainer": "Grandsummoner",
+	"MetaModulePluginMaintainerUrl": "https://github.com/Grandsummoner/beams",
+	"MetaModuleDescription": "Beams: quad drum sampler. 4 tracks of user-loaded WAV round-robin playback, each with its own Euclidean rhythm generator, ported from the VCV Rack plugin.",
+	"MetaModuleIncludedModules": [
+		{
+			"slug": "Beams",
+			"name": "Beams"
+		}
+	]
+}
