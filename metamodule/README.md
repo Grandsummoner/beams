@@ -38,7 +38,7 @@ Mostly widgets (see `mm_widgets.hpp`), plus the few `#ifdef METAMODULE` blocks i
 - **`std::mutex`** doesn't exist on the device's toolchain, so the sample-swap lock is a
   tiny spin lock there (`BeamsMutex`); Rack still uses `std::mutex`.
 - Jacks, knobs, SMPL / FILL / INV / MUTE / LOAD buttons use artwork bundled with the
-  plugin (`svg/*.svg`, pre-rendered 1:1 to `assets/*.png`) on stock `SvgPort` /
+  plugin (`svg/*.svg`, pre-rendered at device pixel size (mm x 1.868) to `assets/*.png`) on stock `SvgPort` /
   `SvgKnob` / `SvgSwitch`. The button labels are part of that art. FILL / INV / MUTE
   light green / orange / maroon when on; SMPL goes blue for random order.
 - The "last folder" memory (`Beams-lastdir.txt`) isn't used on the device; the
